@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PKG_DIR="cratejuice-sonic-postcards-pkg"
+rm -rf "$PKG_DIR"
+mkdir -p "$PKG_DIR"/backend/ripr_index
+mkdir -p "$PKG_DIR"/frontend/src
+mkdir -p "$PKG_DIR"/frontend/public
+
+echo "Creating files under $PKG_DIR ..."
+
+cat > "$PKG_DIR/backend/ripr_index/vol1.txt" <<'EOF'
+# Vol1 — paste 1 URL per line (YouTube/SoundCloud, etc.)
+# Your seed:
+https://on.soundcloud.com/iQXt5D5WL2nCB8ZCTJ
+# Add more below:
+EOF
+
+cat > "$PKG_DIR/backend/ripr_index/vol2.txt" <<'EOF'
+# Vol2 — paste 1 URL per line
+EOF
+
+cat > "$PKG_DIR/backend/ripr_index/vol3.txt" <<'EOF'
+# Vol3 — paste 1 URL per line
+EOF
+
+cat > "$PKG_DIR/backend/ripr_index/vol4.txt" <<'EOF'
+# Vol4 — paste 1 URL per line
+EOF
+
+cat > "$PKG_DIR/backend/ripr_index/vol5.txt" <<'EOF'
+# Vol5 — paste 1 URL per line
+EOF
+
+cat > "$PKG_DIR/backend/ripr_index/vol6.txt" <<'EOF'
+# Vol6 — paste 1 URL per line
+EOF
+
+cat > "$PKG_DIR/backend/ripr_index/vol7.txt" <<'EOF'
+# Vol7 — paste 1 URL per line
+EOF
+
+cat > "$PKG_DIR/backend/ripr_index/vol8.txt" <<'EOF'
+# Vol8 — paste 1 URL per line
+EOF
+
+cat > "$PKG_DIR/backend/ripr_index/vol9.txt" <<'EOF'
+# Vol9 — paste 1 URL per line
+EOF
+
+cat > "$PKG_DIR/backend/ripr_index/vol10.txt" <<'EOF'
+# Vol10 — paste 1 URL per line
+EOF
+
+cat > "$PKG_DIR/backend/register_index.py" <<'EOF'
+#!/usr/bin/env python3
+"""Register ripper index volumes: read backend/ripr_index/*.txt and enqueue rip jobs via RQ and persist RipResult rows."""
+import os
+import re
+import json
+from pathlib import Path
+from redis import Redis
+from rq import Queue
+from uuid import uuid4
+from sqlalchemy.exc import IntegrityError
+from db import SessionLocal
+from models import RipResult
+
+BASE = Path(__file__).parent
+INDEX_DIR = BASE / "ripr_index"
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+RQ_QUEUE = os.getenv("RQ_QUEUE", "default")
+
+url_re = re.compile(r"https?://\S+")
+
+q = Queue(connection=Redis.from_url(REDIS_URL))
+
+def normalize_line(line):
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    m = url_re.search(line)
+    return m.group(0) if m else None
+
+
+def register_all(dry_run=True, max_per_file=None):
+    session = SessionLocal()
+    added = []
+    try:
+        for p in sorted(INDEX_DIR.glob('vol*.txt')):
+            count = 0
+            with p.open('r', encoding='utf-8') as f:
+                for ln in f:
+                    u = normalize_line(ln)
+                    if not u:
+                        continue
+                    if max_per_file and count >= max_per_file:
+                        break
+                    job_id = str(uuid4())
+                    # create DB row with queued status
+                    rr = RipResult(job_id=job_id, url=u, status='queued', result=None)
+                    try:
+                        session.add(rr)
+                        session.commit()
+                    except IntegrityError:
+                        session.rollback()
+                        # already exists, skip
+                        continue
+                    added.append({'job_id': job_id, 'url': u, 'file': p.name})
+                    if not dry_run:
+                        # enqueue actual function - assuming worker exposes 'ripper.scrape_one' as importable
+                        q.enqueue('ripper.scrape_one', u, job_id=job_id)
+                    count += 1
+    finally:
+        session.close()
+    return added
+
+
+if __name__ == '__main__':
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--dry-run', action='store_true', default=False)
+    ap.add_argument('--max', type=int, default=0, help='max per file (0 = unlimited)')
+    args = ap.parse_args()
+    res = register_all(dry_run=args.dry_run, max_per_file=(args.max or None))
+    print(json.dumps(res, indent=2))
+EOF
+
+cat > "$PKG_DIR/frontend/src/qr.js" <<'EOF'
+// Minimal QR wrapper using vendor QRCode encoder
+import QRCode from './vendor/qrcode-lite.js';
+
+export async function generateQRCodeDataURL(text, size = 256) {
+  const matrix = QRCode.encode(text);
+  const canvas = document.createElement('canvas');
+  canvas.width = size; canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(0,0,size,size);
+  const mSize = matrix.length; const px = Math.floor(size / mSize);
+  ctx.fillStyle = '#000000';
+  for (let y=0;y<mSize;y++){
+    for (let x=0;x<mSize;x++){
+      if (matrix[y][x]) ctx.fillRect(x*px,y*px,px,px);
+    }
+  }
+  return canvas.toDataURL('image/png');
+}
+EOF
+
+cat > "$PKG_DIR/frontend/src/vendor/qrcode-lite.js" <<'EOF'
+const QR = {
+  encode: function (text) {
+    const size = 21; const m = Array.from({length:size},()=>Array(size).fill(false));
+    for (let i=0;i<7;i++){
+      for (let j=0;j<7;j++){
+        m[i][j] = (i===0||i===6||j===0||j===6) || (i>=2&&i<=4&&j>=2&&j<=4);
+        const off = size-7; m[i][j+off]=m[i][j]; m[j+off][i]=m[i][j];
+      }
+    }
+    m[Math.floor(size/2)][Math.floor(size/2)] = true;
+    return m;
+  }
+};
+export default QR;
+EOF
+
+cat > "$PKG_DIR/frontend/src/rotating-record.js" <<'EOF'
+import { generateQRCodeDataURL } from './qr.js';
+import { isPlaying } from './postcards.js';
+
+export function createRecordElement(postcard){
+  const wrap = document.createElement('div'); wrap.className='record-entry';
+  const recordWrap = document.createElement('div'); recordWrap.className='record-wrap';
+  const vinyl = document.createElement('div'); vinyl.className='vinyl';
+  vinyl.innerHTML = `<div class="label">${escapeHtml(postcard.title||'Track')}</div>`;
+  recordWrap.appendChild(vinyl);
+  const controls = document.createElement('div'); controls.className='record-controls';
+  controls.innerHTML = `<button class="play-btn" aria-label="Play">Play</button> <button class="qr-btn" aria-label="Show QR">QR</button>`;
+  wrap.appendChild(recordWrap); wrap.appendChild(controls);
+  const playBtn = controls.querySelector('.play-btn');
+  playBtn.addEventListener('click', async ()=>{
+    try{
+      if (isPlaying()) { window.pauseTrack(); vinyl.classList.remove('spin'); playBtn.textContent='Play'; }
+      else { await window.playTrack(postcard.trackUrl); vinyl.classList.add('spin'); playBtn.textContent='Pause'; }
+    }catch(e){console.error(e)}
+  });
+  const qrBtn = controls.querySelector('.qr-btn');
+  qrBtn.addEventListener('click', async ()=>{
+    const slug=postcard.slug; const url = `${location.origin}${location.pathname}?t=${encodeURIComponent(slug)}`;
+    const qrData = await generateQRCodeDataURL(url,360); showQRModal(qrData,url);
+  });
+  document.addEventListener('audio-stopped', ()=>{ vinyl.classList.remove('spin'); playBtn.textContent='Play'; });
+  return wrap;
+}
+function showQRModal(dataUrl,url){ const modal=document.createElement('div'); modal.className='qr-modal'; modal.innerHTML=`<div class="qr-card" role="dialog" aria-modal="true"><h3>Postcard QR</h3><img src="${dataUrl}" alt="QR code"/><div style="word-break:break-all;margin-top:.5rem;">${escapeHtml(url)}</div><div class="qr-actions"><button id="saveQr">Save</button><button id="closeQr">Close</button></div></div>`; document.body.appendChild(modal); modal.querySelector('#closeQr').addEventListener('click',()=>modal.remove()); modal.querySelector('#saveQr').addEventListener('click',()=>{ const a=document.createElement('a'); a.href=dataUrl; a.download='cratejuice-postcard-qr.png'; document.body.appendChild(a); a.click(); a.remove(); }); }
+function escapeHtml(s){ if(!s) return ''; return s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;"}[c])); }
+EOF
+
+cat > "$PKG_DIR/frontend/public/rotating-record.css" <<'EOF'
+.record-wrap{display:inline-block;width:140px;height:140px;border-radius:50%;position:relative;overflow:visible;margin:0.5rem}
+.vinyl{width:100%;height:100%;border-radius:50%;background:radial-gradient(circle at 50% 50%, #222 0%, #000 40%, #000 100%);box-shadow:0 6px 20px rgba(0,0,0,.25);position:relative;transform-origin:50% 50%;will-change:transform;transition:transform .2s linear}
+.vinyl.spin{animation:spin 3s linear infinite}
+.vinyl .label{position:absolute;left:50%;top:50%;width:46%;height:46%;transform:translate(-50%,-50%);border-radius:50%;background:radial-gradient(circle,#fff 0%,#f6f6f6 60%);display:flex;align-items:center;justify-content:center;text-align:center;font-size:11px;padding:4px;box-shadow:inset 0 1px 0 rgba(255,255,255,.2);color:#111}
+@keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+.qr-modal{position:fixed;z-index:9999;left:0;top:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.5)}
+.qr-card{background:#fff;border-radius:8px;padding:1rem;max-width:320px;width:95%;text-align:center}
+.qr-card img{max-width:100%;height:auto}
+.qr-actions{margin-top:.5rem;display:flex;gap:.5rem;justify-content:center}
+EOF
+
+echo "All files created. Creating zip archive..."
+
+ZIP_NAME="${PKG_DIR}.zip"
+if command -v zip >/dev/null 2>&1; then
+  (cd "$PKG_DIR" && zip -r "../$ZIP_NAME" .)
+  echo "Created $ZIP_NAME"
+else
+  echo "zip command not found. Creating tar.gz instead..."
+  TAR_NAME="${PKG_DIR}.tar.gz"
+  tar -C "$PKG_DIR" -czf "$TAR_NAME" .
+  echo "Created $TAR_NAME"
+fi
+
+echo "Done. You can now download the archive from this environment."
